@@ -12,7 +12,7 @@ project "Coral.Managed"
 
     filter { "action:vs* or system:windows" }
         language "C#"
-        dotnetframework "net9.0"
+        dotnetframework "net10.0"
         kind "SharedLib"
         clr "Unsafe"
         targetdir("../Build/%{cfg.buildcfg}")
@@ -36,6 +36,7 @@ project "Coral.Managed"
 			EnableDynamicLoading = "true",
 			PlatformTarget = "x64",
 			GenerateRuntimeConfigurationFiles = "true",
+			RollForward = "Major",
 		}
 
         files {

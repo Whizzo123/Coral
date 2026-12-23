@@ -6,8 +6,11 @@
 #include "MethodInfo.hpp"
 #include "FieldInfo.hpp"
 #include "PropertyInfo.hpp"
+#include "ConstructorInfo.hpp"
+#include "EventInfo.hpp"
 
 #include <optional>
+#include <vector>
 
 namespace Coral {
 
@@ -26,9 +29,15 @@ namespace Coral {
 		bool IsAssignableTo(const Type& InOther) const;
 		bool IsAssignableFrom(const Type& InOther) const;
 
-		std::vector<MethodInfo> GetMethods() const;
-		std::vector<FieldInfo> GetFields() const;
-		std::vector<PropertyInfo> GetProperties() const;
+		// InAdditionalFlags is OR'd with the defaults (Public | NonPublic | Instance | Static). Values
+		// correspond to System.Reflection.BindingFlags — most useful is DeclaredOnly (2) to exclude
+		// inherited members, or FlattenHierarchy (64) to include inherited statics.
+		std::vector<MethodInfo> GetMethods(int32_t InAdditionalFlags = 0) const;
+		std::vector<FieldInfo> GetFields(int32_t InAdditionalFlags = 0) const;
+		std::vector<PropertyInfo> GetProperties(int32_t InAdditionalFlags = 0) const;
+		std::vector<ConstructorInfo> GetConstructors() const;
+		std::vector<EventInfo> GetEvents() const;
+		std::vector<Type*>& GetNestedTypes();
 
 		bool HasAttribute(const Type& InAttributeType) const;
 		std::vector<Attribute> GetAttributes() const;
@@ -72,7 +81,7 @@ namespace Coral {
 		{
 			constexpr size_t parameterCount = sizeof...(InParameters);
 
-			TReturn result;
+			TReturn result{};
 
 			if constexpr (parameterCount > 0)
 			{
@@ -116,6 +125,7 @@ namespace Coral {
 		TypeId m_Id = -1;
 		Type* m_BaseType = nullptr;
 		std::optional<std::vector<Type*>> m_InterfaceTypes = std::nullopt;
+		std::optional<std::vector<Type*>> m_NestedTypes = std::nullopt;
 		Type* m_ElementType = nullptr;
 
 		friend class HostInstance;
@@ -124,6 +134,8 @@ namespace Coral {
 		friend class MethodInfo;
 		friend class FieldInfo;
 		friend class PropertyInfo;
+		friend class ConstructorInfo;
+		friend class EventInfo;
 		friend class Attribute;
 		friend class ReflectionType;
 		friend class ManagedObject;

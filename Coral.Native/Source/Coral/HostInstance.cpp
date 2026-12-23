@@ -22,6 +22,8 @@ namespace Coral {
 		hostfxr_get_runtime_delegate_fn GetRuntimeDelegate = nullptr;
 		hostfxr_close_fn CloseHostFXR = nullptr;
 		load_assembly_and_get_function_pointer_fn GetManagedFunctionPtr = nullptr;
+		load_assembly_fn LoadAssembly = nullptr;
+		get_function_pointer_fn GetFunctionPointer = nullptr;
 	};
 	static CoreCLRFunctions s_CoreCLRFunctions;
 
@@ -56,6 +58,7 @@ namespace Coral {
 	CoralInitStatus HostInstance::Initialize(HostSettings InSettings)
 	{
 		CORAL_VERIFY(!m_Initialized);
+		m_Initialized = true;
 
 		if (!LoadHostFXR())
 		{
@@ -117,11 +120,109 @@ namespace Coral {
 		return alc;
 	}
 
+	AssemblyLoadContext HostInstance::CreateSharedAssemblyLoadContext(std::string_view InName, std::string_view InDllPath)
+	{
+		ScopedString name = String::New(InName);
+		ScopedString dllPath = String::New(InDllPath);
+		AssemblyLoadContext alc;
+		alc.m_ContextId = s_ManagedFunctions.CreateSharedAssemblyLoadContextFptr(name, dllPath);
+		alc.m_IsShared = true;
+		alc.m_Host = this;
+		return alc;
+	}
+
+	std::optional<bool> HostInstance::IsAssemblyLoadContextCollected(int32_t InContextId) const
+	{
+		const int32_t collected = s_ManagedFunctions.QueryContextCollectedFptr(InContextId);
+		if (collected < 0)
+			return std::nullopt;
+
+		return collected != 0;
+	}
+
 	void HostInstance::UnloadAssemblyLoadContext(AssemblyLoadContext& InLoadContext)
 	{
+		// The managed side refuses a shared context too; this keeps its assemblies listed.
+		if (InLoadContext.m_IsShared)
+		{
+			MessageCallback("A shared AssemblyLoadContext can't be unloaded", MessageLevel::Error);
+			return;
+		}
+
 		s_ManagedFunctions.UnloadAssemblyLoadContextFptr(InLoadContext.m_ContextId);
 		InLoadContext.m_ContextId = -1;
 		InLoadContext.m_LoadedAssemblies.Clear();
+	}
+
+	// These may be called before Initialize has installed the message callback.
+	static void ReportHostError(const std::string& InMessage)
+	{
+		if (MessageCallback)
+			MessageCallback(InMessage, MessageLevel::Error);
+	}
+
+	// Fetched on first use, so hosts that never load into the default context pay nothing.
+	static bool EnsureRuntimeDelegate(void* InHostFXRContext, hostfxr_delegate_type InType, void** OutDelegate, const char* InName)
+	{
+		if (*OutDelegate)
+			return true;
+
+		if (!InHostFXRContext || !s_CoreCLRFunctions.GetRuntimeDelegate)
+		{
+			ReportHostError(std::string("Can't get ") + InName + ": the .NET runtime is not initialized.");
+			return false;
+		}
+
+		const int status = s_CoreCLRFunctions.GetRuntimeDelegate(InHostFXRContext, InType, OutDelegate);
+		if (status != StatusCode::Success || !*OutDelegate)
+		{
+			*OutDelegate = nullptr;
+			ReportHostError(std::string("The .NET runtime did not provide ") + InName + " (status: " + std::to_string(status) + "). "
+				"It needs .NET 8 or newer.");
+			return false;
+		}
+
+		return true;
+	}
+
+	bool HostInstance::LoadAssemblyIntoDefaultContext(const std::filesystem::path& InAssemblyPath)
+	{
+		if (!EnsureRuntimeDelegate(m_HostFXRContext, hdt_load_assembly, reinterpret_cast<void**>(&s_CoreCLRFunctions.LoadAssembly), "hdt_load_assembly"))
+			return false;
+
+		if (!std::filesystem::exists(InAssemblyPath))
+		{
+			ReportHostError("Can't load '" + InAssemblyPath.string() + "' into the default load context: the file does not exist.");
+			return false;
+		}
+
+		const int status = s_CoreCLRFunctions.LoadAssembly(InAssemblyPath.c_str(), nullptr, nullptr);
+		if (status != StatusCode::Success)
+		{
+			ReportHostError("Failed to load '" + InAssemblyPath.string() + "' into the default load context (status: " + std::to_string(status) + ").");
+			return false;
+		}
+
+		return true;
+	}
+
+	void* HostInstance::GetDefaultContextFunction(std::string_view InTypeName, std::string_view InMethodName)
+	{
+		if (!EnsureRuntimeDelegate(m_HostFXRContext, hdt_get_function_pointer, reinterpret_cast<void**>(&s_CoreCLRFunctions.GetFunctionPointer), "hdt_get_function_pointer"))
+			return nullptr;
+
+		const UCString typeName = StringHelper::ConvertUtf8ToWide(InTypeName);
+		const UCString methodName = StringHelper::ConvertUtf8ToWide(InMethodName);
+		void* function = nullptr;
+		const int status = s_CoreCLRFunctions.GetFunctionPointer(typeName.c_str(), methodName.c_str(), UNMANAGEDCALLERSONLY_METHOD, nullptr, nullptr, &function);
+		if (status != StatusCode::Success || !function)
+		{
+			ReportHostError("Failed to get [UnmanagedCallersOnly] method '" + std::string(InMethodName) + "' of '" + std::string(InTypeName)
+				+ "' from the default load context (status: " + std::to_string(status) + ").");
+			return nullptr;
+		}
+
+		return function;
 	}
 
 #ifdef CORAL_WINDOWS
@@ -144,70 +245,17 @@ namespace Coral {
 
 	static std::filesystem::path GetHostFXRPath()
 	{
-#ifdef CORAL_WINDOWS
-		std::filesystem::path basePath = "";
-		
-		// Find the Program Files folder
-		TCHAR pf[MAX_PATH];
-		SHGetSpecialFolderPath(
-		nullptr,
-		pf,
-		CSIDL_PROGRAM_FILES,
-		FALSE);
+		std::basic_string<char_t> buffer{};
+		size_t buffer_size{};
 
-		basePath = pf;
-		basePath /= "dotnet/host/fxr/";
+		int result = get_hostfxr_path(nullptr, &buffer_size, nullptr);
+		if (result && result != static_cast<int>(StatusCode::HostApiBufferTooSmall)) return "";
 
-		auto searchPaths = std::array
-		{
-			basePath
-		};
-#elif defined(CORAL_APPLE)
-		auto searchPaths = std::array
-		{
-			std::filesystem::path("/usr/local/share/dotnet/host/fxr/"),
-			std::filesystem::path("/usr/share/dotnet/host/fxr/")
-		};
-#else
-		std::vector<std::filesystem::path> searchPaths;
+		buffer.resize(buffer_size);
+		result = get_hostfxr_path(buffer.data(), &buffer_size, nullptr);
+		if (result) return "";
 
-		if (const char* dotnetRoot = std::getenv("DOTNET_ROOT"))
-			searchPaths.push_back(std::filesystem::path(dotnetRoot) / "host/fxr");
-
-		if (const char* home = std::getenv("HOME"))
-			searchPaths.push_back(std::filesystem::path(home) / ".dotnet/host/fxr");
-
-		searchPaths.push_back("/usr/local/lib/dotnet/host/fxr/");
-		searchPaths.push_back("/usr/local/lib64/dotnet/host/fxr/");
-		searchPaths.push_back("/usr/local/share/dotnet/host/fxr/");
-		searchPaths.push_back("/usr/lib/dotnet/host/fxr/");
-		searchPaths.push_back("/usr/lib64/dotnet/host/fxr/");
-		searchPaths.push_back("/usr/share/dotnet/host/fxr/");
-#endif
-
-		for (const auto& path : searchPaths)
-		{
-			if (!std::filesystem::exists(path))
-				continue;
-
-			for (const auto& dir : std::filesystem::recursive_directory_iterator(path))
-			{
-				if (!dir.is_directory())
-					continue;
-
-				auto dirPath = dir.path().filename();
-				char version = dirPath.string()[0];
-
-				if (version != '9')
-					continue;
-
-				auto res = dir / std::filesystem::path(CORAL_HOSTFXR_NAME);
-				CORAL_VERIFY(std::filesystem::exists(res));
-				return res;
-			}
-		}
-
-		return "";
+		return std::filesystem::path(buffer);
 	}
 
 	bool HostInstance::LoadHostFXR() const
@@ -229,14 +277,21 @@ namespace Coral {
 	#else
 		libraryHandle = LoadLibraryA(hostfxrPath.string().c_str());
 	#endif
-#else
-		libraryHandle = dlopen(hostfxrPath.string().data(), RTLD_NOW | RTLD_GLOBAL);
-#endif
 
 		if (libraryHandle == nullptr)
 		{
+			// TODO(Emily): Log Windows error.
 			return false;
 		}
+#else
+		libraryHandle = dlopen(hostfxrPath.string().data(), RTLD_NOW | RTLD_GLOBAL);
+
+		if (libraryHandle == nullptr)
+		{
+			MessageCallback(dlerror(), MessageLevel::Error);
+			return false;
+		}
+#endif
 
 		// Load CoreCLR functions
 		s_CoreCLRFunctions.SetHostFXRErrorWriter = LoadFunctionPtr<hostfxr_set_error_writer_fn>(libraryHandle, "hostfxr_set_error_writer");
@@ -261,8 +316,18 @@ namespace Coral {
 			}
 
 			int status = s_CoreCLRFunctions.InitHostFXRForRuntimeConfig(runtimeConfigPath.c_str(), nullptr, &m_HostFXRContext);
-			CORAL_VERIFY(status == StatusCode::Success || status == StatusCode::Success_HostAlreadyInitialized || status == StatusCode::Success_DifferentRuntimeProperties);
-			CORAL_VERIFY(m_HostFXRContext != nullptr);
+			if (status != StatusCode::Success && status != StatusCode::Success_HostAlreadyInitialized && status != StatusCode::Success_DifferentRuntimeProperties)
+			{
+				MessageCallback("Failed to initialize .NET runtime from Coral.Managed.runtimeconfig.json (status: " + std::to_string(status) + "). "
+					"Ensure a compatible .NET runtime is installed.", MessageLevel::Error);
+				return false;
+			}
+
+			if (m_HostFXRContext == nullptr)
+			{
+				MessageCallback("hostfxr context is null after initialization.", MessageLevel::Error);
+				return false;
+			}
 
 			std::filesystem::path coralDirectoryPath = m_Settings.CoralDirectory;
 			s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, CORAL_STR("APP_CONTEXT_BASE_DIRECTORY"), coralDirectoryPath.c_str());
@@ -306,6 +371,8 @@ namespace Coral {
 	{
 		s_ManagedFunctions.CreateAssemblyLoadContextFptr = LoadCoralManagedFunctionPtr<CreateAssemblyLoadContextFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("CreateAssemblyLoadContext"));
 		s_ManagedFunctions.UnloadAssemblyLoadContextFptr = LoadCoralManagedFunctionPtr<UnloadAssemblyLoadContextFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("UnloadAssemblyLoadContext"));
+		s_ManagedFunctions.CreateSharedAssemblyLoadContextFptr = LoadCoralManagedFunctionPtr<CreateAssemblyLoadContextFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("CreateSharedAssemblyLoadContext"));
+		s_ManagedFunctions.QueryContextCollectedFptr = LoadCoralManagedFunctionPtr<QueryContextCollectedFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("QueryContextCollected"));
 		s_ManagedFunctions.LoadAssemblyFptr = LoadCoralManagedFunctionPtr<LoadAssemblyFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("LoadAssembly"));
 		s_ManagedFunctions.LoadAssemblyFromMemoryFptr = LoadCoralManagedFunctionPtr<LoadAssemblyFromMemoryFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("LoadAssemblyFromMemory"));
 		s_ManagedFunctions.UnloadAssemblyLoadContextFptr = LoadCoralManagedFunctionPtr<UnloadAssemblyLoadContextFn>(CORAL_STR("Coral.Managed.AssemblyLoader, Coral.Managed"), CORAL_STR("UnloadAssemblyLoadContext"));
@@ -329,6 +396,9 @@ namespace Coral {
 		s_ManagedFunctions.GetTypeMethodsFptr = LoadCoralManagedFunctionPtr<GetTypeMethodsFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeMethods"));
 		s_ManagedFunctions.GetTypeFieldsFptr = LoadCoralManagedFunctionPtr<GetTypeFieldsFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeFields"));
 		s_ManagedFunctions.GetTypePropertiesFptr = LoadCoralManagedFunctionPtr<GetTypePropertiesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeProperties"));
+		s_ManagedFunctions.GetTypeConstructorsFptr = LoadCoralManagedFunctionPtr<GetTypeConstructorsFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeConstructors"));
+		s_ManagedFunctions.GetTypeEventsFptr = LoadCoralManagedFunctionPtr<GetTypeEventsFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeEvents"));
+		s_ManagedFunctions.GetTypeNestedTypesFptr = LoadCoralManagedFunctionPtr<GetTypeNestedTypesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeNestedTypes"));
 		s_ManagedFunctions.HasTypeAttributeFptr = LoadCoralManagedFunctionPtr<HasTypeAttributeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("HasTypeAttribute"));
 		s_ManagedFunctions.GetTypeAttributesFptr = LoadCoralManagedFunctionPtr<GetTypeAttributesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeAttributes"));
 		s_ManagedFunctions.GetTypeManagedTypeFptr = LoadCoralManagedFunctionPtr<GetTypeManagedTypeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetTypeManagedType"));
@@ -336,6 +406,7 @@ namespace Coral {
 		s_ManagedFunctions.InvokeStaticMethodRetFptr = LoadCoralManagedFunctionPtr<InvokeStaticMethodRetFn>(CORAL_STR("Coral.Managed.ManagedObject, Coral.Managed"), CORAL_STR("InvokeStaticMethodRet"));
 
 		s_ManagedFunctions.GetMethodInfoNameFptr = LoadCoralManagedFunctionPtr<GetMethodInfoNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetMethodInfoName"));
+		s_ManagedFunctions.GetMethodInfoFriendlyNameFptr = LoadCoralManagedFunctionPtr<GetMethodInfoFriendlyNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetMethodInfoFriendlyName"));
 		s_ManagedFunctions.GetMethodInfoReturnTypeFptr = LoadCoralManagedFunctionPtr<GetMethodInfoReturnTypeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetMethodInfoReturnType"));
 		s_ManagedFunctions.GetMethodInfoParameterTypesFptr = LoadCoralManagedFunctionPtr<GetMethodInfoParameterTypesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetMethodInfoParameterTypes"));
 		s_ManagedFunctions.GetMethodInfoAccessibilityFptr = LoadCoralManagedFunctionPtr<GetMethodInfoAccessibilityFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetMethodInfoAccessibility"));
@@ -344,11 +415,30 @@ namespace Coral {
 		s_ManagedFunctions.GetFieldInfoNameFptr = LoadCoralManagedFunctionPtr<GetFieldInfoNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoName"));
 		s_ManagedFunctions.GetFieldInfoTypeFptr = LoadCoralManagedFunctionPtr<GetFieldInfoTypeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoType"));
 		s_ManagedFunctions.GetFieldInfoAccessibilityFptr = LoadCoralManagedFunctionPtr<GetFieldInfoAccessibilityFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoAccessibility"));
+		s_ManagedFunctions.GetFieldInfoIsStaticFptr = LoadCoralManagedFunctionPtr<GetFieldInfoIsStaticFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoIsStatic"));
+		s_ManagedFunctions.GetFieldInfoIsLiteralFptr = LoadCoralManagedFunctionPtr<GetFieldInfoIsLiteralFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoIsLiteral"));
+		s_ManagedFunctions.GetFieldInfoIsInitOnlyFptr = LoadCoralManagedFunctionPtr<GetFieldInfoIsInitOnlyFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoIsInitOnly"));
 		s_ManagedFunctions.GetFieldInfoAttributesFptr = LoadCoralManagedFunctionPtr<GetFieldInfoAttributesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetFieldInfoAttributes"));
 
 		s_ManagedFunctions.GetPropertyInfoNameFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoName"));
 		s_ManagedFunctions.GetPropertyInfoTypeFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoTypeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoType"));
+		s_ManagedFunctions.GetPropertyInfoHasGetterFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoHasGetterFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoHasGetter"));
+		s_ManagedFunctions.GetPropertyInfoHasSetterFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoHasSetterFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoHasSetter"));
+		s_ManagedFunctions.GetPropertyInfoGetterAccessibilityFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoGetterAccessibilityFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoGetterAccessibility"));
+		s_ManagedFunctions.GetPropertyInfoSetterAccessibilityFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoSetterAccessibilityFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoSetterAccessibility"));
+		s_ManagedFunctions.GetPropertyInfoIsStaticFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoIsStaticFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoIsStatic"));
 		s_ManagedFunctions.GetPropertyInfoAttributesFptr = LoadCoralManagedFunctionPtr<GetPropertyInfoAttributesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetPropertyInfoAttributes"));
+
+		s_ManagedFunctions.GetConstructorInfoFriendlyNameFptr = LoadCoralManagedFunctionPtr<GetConstructorInfoFriendlyNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetConstructorInfoFriendlyName"));
+		s_ManagedFunctions.GetConstructorInfoAccessibilityFptr = LoadCoralManagedFunctionPtr<GetConstructorInfoAccessibilityFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetConstructorInfoAccessibility"));
+		s_ManagedFunctions.GetConstructorInfoAttributesFptr = LoadCoralManagedFunctionPtr<GetConstructorInfoAttributesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetConstructorInfoAttributes"));
+
+		s_ManagedFunctions.GetEventInfoNameFptr = LoadCoralManagedFunctionPtr<GetEventInfoNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetEventInfoName"));
+		s_ManagedFunctions.GetEventInfoFriendlyNameFptr = LoadCoralManagedFunctionPtr<GetEventInfoFriendlyNameFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetEventInfoFriendlyName"));
+		s_ManagedFunctions.GetEventInfoHandlerTypeFptr = LoadCoralManagedFunctionPtr<GetEventInfoHandlerTypeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetEventInfoHandlerType"));
+		s_ManagedFunctions.GetEventInfoAccessibilityFptr = LoadCoralManagedFunctionPtr<GetEventInfoAccessibilityFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetEventInfoAccessibility"));
+		s_ManagedFunctions.GetEventInfoIsStaticFptr = LoadCoralManagedFunctionPtr<GetEventInfoIsStaticFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetEventInfoIsStatic"));
+		s_ManagedFunctions.GetEventInfoAttributesFptr = LoadCoralManagedFunctionPtr<GetEventInfoAttributesFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetEventInfoAttributes"));
 
 		s_ManagedFunctions.GetAttributeFieldValueFptr = LoadCoralManagedFunctionPtr<GetAttributeFieldValueFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetAttributeFieldValue"));
 		s_ManagedFunctions.GetAttributeTypeFptr = LoadCoralManagedFunctionPtr<GetAttributeTypeFn>(CORAL_STR("Coral.Managed.TypeInterface, Coral.Managed"), CORAL_STR("GetAttributeType"));
@@ -375,7 +465,6 @@ namespace Coral {
 
 		int status = s_CoreCLRFunctions.GetManagedFunctionPtr(InAssemblyPath.c_str(), InTypeName, InMethodName, InDelegateType, nullptr, &funcPtr);
 		if(status != StatusCode::Success || !funcPtr) {
-			std::cerr << "Failed to retrieve managed function pointer `" << InTypeName << "`::`" << InMethodName << "` from `" << InAssemblyPath << "`" << std::endl;
 			CORAL_VERIFY(false);
 		}
 

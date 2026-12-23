@@ -16,6 +16,10 @@ namespace Coral {
 
 		TypeAccessibility GetAccessibility() const;
 
+		bool IsStatic() const;
+		bool IsLiteral() const;
+		bool IsInitOnly() const;
+
 		std::vector<Attribute> GetAttributes() const;
 
 	private:

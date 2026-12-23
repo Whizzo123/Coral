@@ -14,6 +14,12 @@ namespace Coral {
 		String GetName() const;
 		Type& GetType();
 
+		bool HasGetter() const;
+		bool HasSetter() const;
+		TypeAccessibility GetGetterAccessibility() const;
+		TypeAccessibility GetSetterAccessibility() const;
+		bool IsStatic() const;
+
 		std::vector<Attribute> GetAttributes() const;
 
 	private:
