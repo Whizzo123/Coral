@@ -15,7 +15,7 @@ namespace Coral {
 		template<typename TReturn>
 		TReturn GetFieldValue(std::string_view InFieldName)
 		{
-			TReturn result;
+			TReturn result{};
 			GetFieldValueInternal(InFieldName, &result);
 			return result;
 		}
@@ -31,6 +31,8 @@ namespace Coral {
 		friend class MethodInfo;
 		friend class FieldInfo;
 		friend class PropertyInfo;
+		friend class ConstructorInfo;
+		friend class EventInfo;
 	};
 
 }

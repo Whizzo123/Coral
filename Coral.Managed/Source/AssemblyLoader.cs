@@ -26,12 +26,21 @@ public static class AssemblyLoader
 	private static readonly Dictionary<Type, AssemblyLoadStatus> s_AssemblyLoadErrorLookup = new();
 	private static readonly Dictionary<int, Dictionary<int, Assembly>> s_AssemblyCache = new();
 #if DEBUG
-	private static readonly Dictionary<int, List<GCHandle>> s_AllocatedHandles = new();
+	private static readonly Dictionary<Assembly, List<GCHandle>> s_AllocatedHandles = new(ReferenceEqualityComparer.Instance);
 #endif
 	private static AssemblyLoadStatus s_LastLoadStatus = AssemblyLoadStatus.Success;
 
 	private static readonly int CORAL_ALC_CACHE_ID = -1;
 	private static readonly AssemblyLoadContext? s_CoralAssemblyLoadContext;
+
+	// Non-collectible contexts whose assemblies every other context shares, such as a host API
+	// library that every script context references. Resolved by name before a context probes its
+	// own folders, so each is loaded once however many contexts reference it. Never unloaded.
+	private static readonly List<AssemblyLoadContext> s_SharedContexts = new();
+	private static readonly HashSet<int> s_SharedContextIds = new();
+	// Each unloaded context, weakly, so a host can check it was freed. Keyed by context id, the
+	// name's hash: creating a context of the same name forgets the entry.
+	private static readonly Dictionary<int, WeakReference> s_UnloadedContexts = new();
 
 	static AssemblyLoader()
 	{
@@ -99,6 +108,16 @@ public static class AssemblyLoader
 				return cachedAssembly;
 			}
 
+			// A shared context's copy before anything is probed, so there is only ever one.
+			foreach (var shared in s_SharedContexts)
+			{
+				foreach (var assembly in shared.Assemblies)
+				{
+					if (assembly.GetName().Name == InAssemblyName.Name)
+						return assembly;
+				}
+			}
+
 			if (s_CoralAssemblyLoadContext != null)
 			{
 				foreach (var assembly in s_CoralAssemblyLoadContext.Assemblies)
@@ -160,18 +179,51 @@ public static class AssemblyLoader
 	[UnmanagedCallersOnly]
 	internal static int CreateAssemblyLoadContext(NativeString InName, NativeString InDllPath)
 	{
+		return CreateContext(InName, InDllPath, collectible: true);
+	}
+
+	// A context whose assemblies every other context shares (see s_SharedContexts).
+	[UnmanagedCallersOnly]
+	internal static int CreateSharedAssemblyLoadContext(NativeString InName, NativeString InDllPath)
+	{
+		try
+		{
+			return CreateContext(InName, InDllPath, collectible: false);
+		}
+		catch (Exception error)
+		{
+			try { HandleException(error); } catch { }
+			return -1;
+		}
+	}
+
+	private static int CreateContext(NativeString InName, NativeString InDllPath, bool collectible)
+	{
 		string? name = InName;
 
 		if (name == null)
 			return -1;
 
-		var alc = new AssemblyLoadContext(name, true);
+		// A shared context outlives the HostInstance that made it; a later one gets it back.
+		int existingId = name.GetHashCode();
+		if (!collectible && s_SharedContextIds.Contains(existingId))
+			return existingId;
+
+		var alc = new AssemblyLoadContext(name, collectible);
 		alc.Resolving += ResolveAssembly;
-		alc.Unloading += ctx => s_AssemblyCache.Remove(ctx.Name!.GetHashCode());
+		if (collectible)
+			alc.Unloading += ctx => s_AssemblyCache.Remove(ctx.Name!.GetHashCode());
 
 		int contextId = name.GetHashCode();
+		// A new context under an unloaded one's name is live, so QueryContextCollected forgets it.
+		s_UnloadedContexts.Remove(contextId);
 		s_AssemblyContexts.Add(contextId, alc);
 		s_AssemblyCache.Add(contextId, new());
+		if (!collectible)
+		{
+			s_SharedContexts.Add(alc);
+			s_SharedContextIds.Add(contextId);
+		}
 
 		var path = InDllPath.ToString();
 		LogMessage($"Added ALC '{name}' with ID '{contextId}'", MessageLevel.Trace);
@@ -180,8 +232,29 @@ public static class AssemblyLoader
 		return contextId;
 	}
 
+	// 1 once an unloaded context has been freed, 0 while something still holds it, -1 for a
+	// context that was never unloaded. Meaningful after a full collection.
+	[UnmanagedCallersOnly]
+	internal static int QueryContextCollected(int InContextId)
+	{
+		if (!s_UnloadedContexts.TryGetValue(InContextId, out var context))
+			return -1;
+
+		return context.IsAlive ? 0 : 1;
+	}
+
 	[UnmanagedCallersOnly]
 	internal static void UnloadAssemblyLoadContext(int InContextId)
+	{
+		try { UnloadContext(InContextId); }
+		catch (Exception error)
+		{
+			// Diagnostics can allocate too; no managed exception may cross the native boundary.
+			try { HandleException(error); } catch { }
+		}
+	}
+
+	private static void UnloadContext(int InContextId)
 	{
 		if (!s_AssemblyContexts.TryGetValue(InContextId, out var alc))
 		{
@@ -195,13 +268,18 @@ public static class AssemblyLoader
 			return;
 		}
 
+		if (s_SharedContextIds.Contains(InContextId))
+		{
+			LogMessage($"AssemblyLoadContext '{alc.Name}' is shared by every other context and can't be unloaded.", MessageLevel.Error);
+			return;
+		}
+
 #if DEBUG
 		foreach (var assembly in alc.Assemblies)
 		{
 			var assemblyName = assembly.GetName();
-			int assemblyId = assemblyName.Name!.GetHashCode();
 
-			if (!s_AllocatedHandles.TryGetValue(assemblyId, out var handles))
+			if (!s_AllocatedHandles.TryGetValue(assembly, out var handles))
 			{
 				continue;
 			}
@@ -232,20 +310,18 @@ public static class AssemblyLoader
 				handle.Free();
 			}
 
-			s_AllocatedHandles.Remove(assemblyId);
+			s_AllocatedHandles.Remove(assembly);
 		}
 #endif
 
-		ManagedObject.s_CachedMethods.Clear();
-
-		TypeInterface.s_CachedTypes.Clear();
-		TypeInterface.s_CachedMethods.Clear();
-		TypeInterface.s_CachedFields.Clear();
-		TypeInterface.s_CachedProperties.Clear();
-		TypeInterface.s_CachedAttributes.Clear();
+		// Preserve every still-live peer's native reflection handles. Remove all
+		// managed cache roots owned by (or constructed with types from) this context.
+		ManagedObject.RemoveContext(alc);
+		TypeInterface.RemoveContext(alc);
 
 		s_AssemblyContexts.Remove(InContextId);
 		s_AlcDllPaths.Remove(InContextId);
+		s_UnloadedContexts[InContextId] = new WeakReference(alc);
 		alc.Unload();
 	}
 
@@ -283,9 +359,26 @@ public static class AssemblyLoader
 
 			Assembly? assembly = null;
 
-			using (var file = MemoryMappedFile.CreateFromFile(InAssemblyFilePath!))
+			// A shared context holds one copy of each assembly; loading it again (from a later
+			// HostInstance, say) returns that copy.
+			if (s_SharedContextIds.Contains(InContextId))
 			{
-				using var stream = file.CreateViewStream();
+				string requested = Path.GetFileNameWithoutExtension(InAssemblyFilePath!);
+				foreach (var loaded in alc.Assemblies)
+				{
+					if (loaded.GetName().Name != requested)
+						continue;
+
+					int loadedId = requested.GetHashCode();
+					s_AssemblyCache[InContextId].TryAdd(loadedId, loaded);
+					s_LastLoadStatus = AssemblyLoadStatus.Success;
+					return loadedId;
+				}
+			}
+
+			using (var file = MemoryMappedFile.CreateFromFile(InAssemblyFilePath!, FileMode.Open, null, 0, MemoryMappedFileAccess.Read))
+			{
+				using var stream = file.CreateViewStream(0, 0, MemoryMappedFileAccess.Read);
 				assembly = alc.LoadFromStream(stream);
 			}
 
@@ -298,7 +391,8 @@ public static class AssemblyLoader
 		}
 		catch (Exception ex)
 		{
-			s_AssemblyLoadErrorLookup.TryGetValue(ex.GetType(), out s_LastLoadStatus);
+			if (!s_AssemblyLoadErrorLookup.TryGetValue(ex.GetType(), out s_LastLoadStatus))
+				s_LastLoadStatus = AssemblyLoadStatus.UnknownError;
 			HandleException(ex);
 			return -1;
 		}
@@ -339,7 +433,8 @@ public static class AssemblyLoader
 		}
 		catch (Exception ex)
 		{
-			s_AssemblyLoadErrorLookup.TryGetValue(ex.GetType(), out s_LastLoadStatus);
+			if (!s_AssemblyLoadErrorLookup.TryGetValue(ex.GetType(), out s_LastLoadStatus))
+				s_LastLoadStatus = AssemblyLoadStatus.UnknownError;
 			HandleException(ex);
 			return -1;
 		}
@@ -366,13 +461,11 @@ public static class AssemblyLoader
 	// so that we can check that they've all been freed when the assembly is unloaded.
 	internal static void RegisterHandle(Assembly InAssembly, GCHandle InHandle)
 	{
-		var assemblyName = InAssembly.GetName();
-		int assemblyId = assemblyName.Name!.GetHashCode();
 
-		if (!s_AllocatedHandles.TryGetValue(assemblyId, out var handles))
+		if (!s_AllocatedHandles.TryGetValue(InAssembly, out var handles))
 		{
-			s_AllocatedHandles.Add(assemblyId, new List<GCHandle>());
-			handles = s_AllocatedHandles[assemblyId];
+			s_AllocatedHandles.Add(InAssembly, new List<GCHandle>());
+			handles = s_AllocatedHandles[InAssembly];
 		}
 
 		handles.Add(InHandle);
@@ -381,9 +474,8 @@ public static class AssemblyLoader
 	internal static void DeregisterHandle(Assembly InAssembly, GCHandle InHandle)
 	{
 		var assemblyName = InAssembly.GetName();
-		int assemblyId = assemblyName.Name!.GetHashCode();
 
-		if (!s_AllocatedHandles.TryGetValue(assemblyId, out var handles))
+		if (!s_AllocatedHandles.TryGetValue(InAssembly, out var handles))
 		{
 			return;
 		}

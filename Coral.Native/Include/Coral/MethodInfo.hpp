@@ -7,11 +7,13 @@ namespace Coral {
 
 	class Type;
 	class Attribute;
+	class ManagedObject;
 
 	class MethodInfo
 	{
 	public:
 		String GetName() const;
+		String GetFriendlyName() const;
 
 		Type& GetReturnType();
 		const std::vector<Type*>& GetParameterTypes();

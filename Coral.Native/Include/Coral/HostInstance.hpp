@@ -6,7 +6,7 @@
 #include "ManagedObject.hpp"
 
 #include <functional>
-#include <filesystem>
+#include <optional>
 
 namespace Coral {
 
@@ -45,6 +45,29 @@ namespace Coral {
 		// `InDllPath` is a colon-separated list of paths from which AssemblyLoader will try and resolve load paths at runtime.
 		// This does not affect the behaviour of LoadAssembly from native code.
 		AssemblyLoadContext CreateAssemblyLoadContext(std::string_view InName, std::string_view InDllPath);
+
+		// A context that is never unloaded, whose assemblies every other context resolves by name
+		// before probing its own folders, so they are loaded once however many contexts reference
+		// them: a host API library shared by every script context, say. Its own references
+		// resolve as any context's do. UnloadAssemblyLoadContext refuses it. Creating one again
+		// under the same name, from this or a later HostInstance, returns the same context.
+		AssemblyLoadContext CreateSharedAssemblyLoadContext(std::string_view InName, std::string_view InDllPath);
+
+		// After UnloadAssemblyLoadContext and a full collection, whether the context was freed.
+		// Nullopt for a context that was never unloaded, or that a new context of the same name
+		// has replaced. Takes the id the context had before it was unloaded.
+		std::optional<bool> IsAssemblyLoadContextCollected(int32_t InContextId) const;
+
+		// Loads an assembly into the runtime's default load context, which never unloads (hostfxr's hdt_load_assembly,
+		// .NET 8+). Coral.Managed itself lives in an isolated component context, so assemblies loaded here can't share
+		// Coral's types; this is for hosts that need their own static entry points. False, with an error message, on
+		// failure.
+		bool LoadAssemblyIntoDefaultContext(const std::filesystem::path& InAssemblyPath);
+
+		// The address of a static [UnmanagedCallersOnly] method of a type in the default load context (hostfxr's
+		// hdt_get_function_pointer). `InTypeName` is assembly-qualified: "Namespace.Type, AssemblyName". Nullptr, with
+		// an error message, when it can't be resolved.
+		void* GetDefaultContextFunction(std::string_view InTypeName, std::string_view InMethodName);
 
 	private:
 		bool LoadHostFXR() const;
